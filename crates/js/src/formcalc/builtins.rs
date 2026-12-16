@@ -1,9 +1,9 @@
 use super::ast::Expr;
-use super::dates::{MAX_DAYS, civil_from_days, days_from_civil, format_date, parse_date};
+use super::dates::{MAX_DAYS, civil_from_days, days_from_civil, format_date, parse_date, parse_iso_date};
 use super::parser::parse;
 use super::value::{Val, fixed, is_numeric_text, parse_num};
-use super::words::word_num;
-use super::*;
+use super::words::{WordStyle, decode_entities, word_num};
+use super::{EVAL_TOO_LONG, Interp, MAX_STRING, R, STRING_TOO_LONG, XfaKind, is_limit};
 
 impl Interp<'_> {
     /// A built-in function: its result is never a string past [`MAX_STRING`], and work on
@@ -21,21 +21,37 @@ impl Interp<'_> {
 
     fn builtin_inner(&mut self, name: &str, args: &[Expr]) -> R<Val> {
         let lower = name.to_ascii_lowercase();
-        let n = |v: f64| Ok(Val::Num(v));
+        if let Some(value) = self.date_builtin(&lower, args)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.financial_builtin(&lower, args)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.unit_builtin(&lower, args)? {
+            return Ok(value);
+        }
         Ok(match lower.as_str() {
             // ── arithmetic
-            "abs" => return n(self.arg_num(args, 0)?.abs()),
-            "ceil" => return n(self.arg_num(args, 0)?.ceil()),
-            "floor" => return n(self.arg_num(args, 0)?.floor()),
+            // A null argument (an empty field) gives null, so the field showing it stays empty.
+            "abs" => return Ok(self.arg_num_or_null(args, 0)?.map_or(Val::Null, |a| Val::Num(a.abs()))),
+            "ceil" => return Ok(self.arg_num_or_null(args, 0)?.map_or(Val::Null, |a| Val::Num(a.ceil()))),
+            "floor" => return Ok(self.arg_num_or_null(args, 0)?.map_or(Val::Null, |a| Val::Num(a.floor()))),
             "mod" => {
-                let (a, b) = (self.arg_num(args, 0)?, self.arg_num(args, 1)?);
+                let (a, b) = (self.arg_num_or_null(args, 0)?, self.arg_num_or_null(args, 1)?);
+                let (Some(a), Some(b)) = (a, b) else { return Ok(Val::Null) };
                 if b == 0.0 {
                     return Err("division by zero".into());
                 }
                 Val::Num(a - b * (a / b).trunc())
             }
             "round" => {
-                let a = self.arg_num(args, 0)?;
+                let Some(a) = self.arg_num_or_null(args, 0)? else {
+                    // The places are still evaluated, for what they do.
+                    if args.len() > 1 {
+                        self.arg(args, 1)?;
+                    }
+                    return Ok(Val::Null);
+                };
                 let places = if args.len() > 1 { self.arg_num(args, 1)?.clamp(0.0, 12.0) as i32 } else { 0 };
                 let k = 10f64.powi(places);
                 let scaled = a * k;
@@ -51,10 +67,17 @@ impl Interp<'_> {
                 Val::Num(vals.iter().filter(|v| counts(v)).count() as f64)
             }
             "sum" | "avg" | "max" | "min" => {
+                // Nulls are left out; with nothing left the result is null, not 0.
                 let vals = self.arg_values(args)?;
                 let nums: Vec<f64> = vals.iter().map(|v| self.to_num(v)).collect();
                 match lower.as_str() {
-                    "sum" => Val::Num(nums.iter().sum()),
+                    "sum" => {
+                        if nums.is_empty() {
+                            Val::Null
+                        } else {
+                            Val::Num(nums.iter().sum())
+                        }
+                    }
                     "avg" => {
                         if nums.is_empty() {
                             Val::Null
@@ -183,7 +206,14 @@ impl Interp<'_> {
             "wordnum" => {
                 let v = self.arg_num(args, 0)?;
                 let kind = if args.len() > 1 { self.arg_num(args, 1)? } else { 0.0 };
-                Val::Str(word_num(v, kind == 2.0))
+                let style = if kind == 1.0 {
+                    WordStyle::Dollars
+                } else if kind == 2.0 {
+                    WordStyle::DollarsAndCents
+                } else {
+                    WordStyle::Number
+                };
+                Val::Str(word_num(v, style))
             }
             "uuid" => Val::Str(format!("{:032x}", (self.steps as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835))),
             "encode" | "decode" => {
@@ -191,7 +221,8 @@ impl Interp<'_> {
                 let kind = if args.len() > 1 { self.arg_str(args, 1)?.to_ascii_lowercase() } else { "url".into() };
                 Val::Str(match (lower.as_str(), kind.as_str()) {
                     ("encode", "html" | "xml") => s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;"),
-                    ("decode", "html" | "xml") => s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&"),
+                    ("decode", "xml") => decode_entities(&s, false),
+                    ("decode", "html") => decode_entities(&s, true),
                     ("encode", _) => s
                         .bytes()
                         .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
@@ -271,7 +302,31 @@ impl Interp<'_> {
                 let cleaned: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
                 parse_num(&cleaned).map_or(Val::Null, Val::Num)
             }
-            // ── dates and times (days since 1900-01-01 = 1; milliseconds since midnight)
+            "ref" => {
+                let Some(e) = args.first() else { return Ok(Val::Null) };
+                self.eval(e)?
+            }
+            "eval" => {
+                let src = self.arg_str(args, 0)?;
+                // Its syntax tree, many times the size of its source, is held while it runs and
+                // kept for good if it declares a function: a run reads no more source through
+                // Eval than one script may hold.
+                self.evaluated = self.evaluated.saturating_add(src.len());
+                if self.evaluated > crate::MAX_SCRIPT_BYTES {
+                    return Err(EVAL_TOO_LONG.into());
+                }
+                self.charge((src.len() / 16) as u64)?;
+                let body = parse(&src)?;
+                let (_, v) = self.block(&body)?;
+                v
+            }
+            "get" | "post" | "put" => return Err(format!("{name}: network access is not available to form scripts")),
+            _ => return Err(format!("unknown function {name}")),
+        })
+    }
+
+    fn date_builtin(&mut self, lower: &str, args: &[Expr]) -> R<Option<Val>> {
+        let value = match lower {
             "date" => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -298,13 +353,15 @@ impl Interp<'_> {
                 let s = self.arg_str(args, 0)?;
                 let pic = if lower == "isodate2num" || args.len() < 2 { "YYYY-MM-DD".to_string() } else { self.arg_str(args, 1)? };
                 let parsed = parse_date(&s, &pic).or_else(|| parse_date(&s, "YYYYMMDD")).or_else(|| parse_date(&s, "YYYY-MM-DD"));
+                // IsoDate2Num also reads a year alone or a year and month (`1900`, `1900-01`).
+                let parsed = if lower == "isodate2num" { parsed.or_else(|| parse_iso_date(&s)) } else { parsed };
                 parsed.map_or(Val::Num(0.0), |(y, m, d)| Val::Num(days_from_civil(y, m, d) as f64))
             }
             "num2date" => {
                 let days = self.arg_num(args, 0)?;
                 let pic = if args.len() > 1 { self.arg_str(args, 1)? } else { "MMM D, YYYY".into() };
                 if !days.is_finite() || days.abs() >= MAX_DAYS {
-                    return Ok(Val::Null);
+                    return Ok(Some(Val::Null));
                 }
                 let (y, m, d) = civil_from_days(days as i64);
                 Val::Str(format_date(y, m, d, &pic))
@@ -326,7 +383,7 @@ impl Interp<'_> {
             "num2time" | "num2gmtime" => {
                 let ms = self.arg_num(args, 0)?;
                 if !ms.is_finite() || ms < 0.0 {
-                    return Ok(Val::Null);
+                    return Ok(Some(Val::Null));
                 }
                 let s = (ms / 1000.0) as u64;
                 Val::Str(format!("{:02}:{:02}:{:02}", (s / 3600) % 24, (s / 60) % 60, s % 60))
@@ -344,7 +401,13 @@ impl Interp<'_> {
                     parts.next().and_then(|p| p.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0).min(1_000_000.0);
                 Val::Num(((h * 3600 + m * 60) * 1000) as f64 + (sec * 1000.0).round())
             }
-            // ── financial
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    fn financial_builtin(&mut self, lower: &str, args: &[Expr]) -> R<Option<Val>> {
+        let value = match lower {
             "fv" => {
                 let (p, r, k) = (self.arg_num(args, 0)?, self.arg_num(args, 1)?, self.arg_num(args, 2)?);
                 Val::Num(if r == 0.0 { p * k } else { p * (((1.0 + r).powf(k) - 1.0) / r) })
@@ -387,13 +450,27 @@ impl Interp<'_> {
                 Val::Num(flows.iter().enumerate().map(|(i, v)| self.to_num(v) / (1.0 + r).powi(i as i32 + 1)).sum())
             }
             "ipmt" | "ppmt" => {
-                let (pv, r, pmt, first, count) = (
+                let (pv, annual, pmt, first, count) = (
                     self.arg_num(args, 0)?,
                     self.arg_num(args, 1)?,
                     self.arg_num(args, 2)?,
                     self.arg_num(args, 3)?.max(1.0),
                     self.arg_num(args, 4)?.max(1.0),
                 );
+                // The rate is annual and the payments monthly (FormCalc specification, IPmt and PPmt).
+                let r = annual / 12.0;
+                // A payment below the first month's interest repays nothing, and both answer 0.
+                // The margin covers rounding only: the three inputs, `annual / 12.0` and `pv * r`
+                // each round by at most half an epsilon, so four epsilons of the interest absorb
+                // them. `IPmt(35, 0.12, 0.35, 1, 12)` has `pv * r` = 0.35000000000000003, and its
+                // payment still covers the interest. The epsilons multiply first, so an interest
+                // near `f64::MAX` keeps a finite margin. An infinite or NaN product keeps a zero
+                // margin, so it compares as before.
+                let first_interest = pv * r;
+                let margin = if first_interest.is_finite() { first_interest.abs() * (4.0 * f64::EPSILON) } else { 0.0 };
+                if pmt < first_interest - margin {
+                    return Ok(Some(Val::Num(0.0)));
+                }
                 let (mut balance, mut interest, mut principal) = (pv, 0.0, 0.0);
                 for period in 1..=((first + count - 1.0).min(10_000.0) as u32) {
                     self.step()?;
@@ -428,7 +505,13 @@ impl Interp<'_> {
                 }
                 Val::Num((lo + hi) / 2.0 * 12.0)
             }
-            // ── units and references
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    fn unit_builtin(&mut self, lower: &str, args: &[Expr]) -> R<Option<Val>> {
+        let value = match lower {
             "unittype" => {
                 let s = self.arg_str(args, 0)?;
                 let unit: String = s.trim().chars().skip_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == '+').collect();
@@ -459,19 +542,8 @@ impl Interp<'_> {
                 let target = if to.trim().is_empty() { unit.clone() } else { to };
                 Val::Num(v / per_in(&unit) * per_in(&target))
             }
-            "ref" => {
-                let Some(e) = args.first() else { return Ok(Val::Null) };
-                self.eval(e)?
-            }
-            "eval" => {
-                let src = self.arg_str(args, 0)?;
-                self.charge((src.len() / 16) as u64)?;
-                let body = parse(&src)?;
-                let (_, v) = self.block(&body)?;
-                v
-            }
-            "get" | "post" | "put" => return Err(format!("{name}: network access is not available to form scripts")),
-            _ => return Err(format!("unknown function {name}")),
-        })
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
     }
 }
